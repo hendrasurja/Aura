@@ -345,7 +345,7 @@
     return t.length ? Math.min(...t) : 0;
   }
 
-  const BUILD = '14';
+  const BUILD = '15';
   // ───────── schedule questions answered straight from the calendar (no AI involved) ─────────
   const guessLang = (t) => (/\b(besok|lusa|hari ini|jadwal|kalender|agenda|saya|aku|gue|apa|ada|minggu|pekan|senin|selasa|rabu|kamis|jumat|sabtu|rapat|acara|kosong|sibuk|bisa)\b/i.test(t) ? 'id' : 'en');
   /** "what's on my calendar tomorrow", "am I free Friday afternoon", "apa jadwal saya besok"… (not adding events) */
@@ -516,13 +516,21 @@
   function weatherWord(code, lang = 'en') { const t = WX[lang] || WX.en; let w = t[0][1]; for (const [c, x] of t) if (code >= c) w = x; return w; }
   const greetingFor = (h, lang) => (lang === 'id' ? (h < 11 ? 'Selamat pagi' : h < 15 ? 'Selamat siang' : h < 18 ? 'Selamat sore' : 'Selamat malam') : (h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'));
   /** Brief text from whatever parts could be fetched: cal {items} | weather {city,temp,min,max,rain,code} | btc {usd,chg} | spx 'S&P 500 6,123 (+0.4%)' */
-  function formatBrief({ name, lang = 'en', now = new Date(), cal, weather, btc, spx }) {
+  function formatBrief({ name, lang = 'en', now = new Date(), cal, weather, btc, spx, mail, tasks }) {
     const hi = `${greetingFor(now.getHours(), lang)}${name ? ', ' + name : ''}`;
     const id = lang === 'id'; const parts = []; const spoken = [];
     if (cal) {
       const out = formatSchedule(cal.items || [], parseRange('today', now), { lang });
       const [sentence, list] = out.text.split('\n\n');
       parts.push(`${id ? 'Kalender' : 'Calendar'}\n${sentence}${list ? '\n' + list : ''}`); spoken.push(out.speak);
+    }
+    if (mail) {
+      const t = mail.n ? (id ? `${mail.n}${mail.n >= 10 ? '+' : ''} email belum dibaca. Terbaru dari ${mail.name}: “${clip(mail.subject, 60)}”.` : `${mail.n}${mail.n >= 10 ? '+' : ''} unread email${mail.n > 1 ? 's' : ''}. Latest from ${mail.name}: “${clip(mail.subject, 60)}”.`) : (id ? 'Tidak ada email baru.' : 'No new emails.');
+      parts.push(`${id ? 'Kotak masuk' : 'Inbox'}\n${t}`); spoken.push(mail.n ? (id ? `Ada ${mail.n} email belum dibaca.` : `You have ${mail.n} unread email${mail.n > 1 ? 's' : ''}.`) : (id ? 'Tidak ada email baru.' : 'No new emails.'));
+    }
+    if (tasks && tasks.length) {
+      const names = tasks.slice(0, 3).map((x) => clip(x.title, 40)).join(', ');
+      parts.push(`${id ? 'Tugas' : 'Tasks'}\n${id ? `${tasks.length} jatuh tempo hari ini: ${names}.` : `${tasks.length} due today: ${names}.`}`); spoken.push(id ? `Ada ${tasks.length} tugas hari ini.` : `${tasks.length} task${tasks.length > 1 ? 's' : ''} due today.`);
     }
     if (weather) {
       const w = weatherWord(weather.code, lang);
@@ -557,7 +565,208 @@
     return `Heads up: ${label} is at ${used} of about ${limit} free requests today. When it runs out she'll switch to the next brain by herself.`;
   }
 
-  const api = { reminderIntent, REPEAT_RRULE, REPEAT_TEXT, parseReminderJson, briefIntent, weatherWord, greetingFor, formatBrief, usageOf, usageBump, usageTotal, defaultLimit, usageWarning, BUILD, guessLang, scheduleIntent, isFreeQuestion, parseRange, rangeLabel, normalizeEvents, freeGaps, formatSchedule, calendarIntent, parseEventJson, CATALOG, LITE, defaultPool, describe, available, quotaResetAt, classifyFailure, markFail, markOk, backText, statusOf, restingSummary, soonestReturn,
+  // ───────── Google scopes, Gmail, Tasks and the proactive watcher (v15) ─────────
+  const GSCOPE = { calEvents: 'https://www.googleapis.com/auth/calendar.events', calRead: 'https://www.googleapis.com/auth/calendar.readonly',
+    gmailRead: 'https://www.googleapis.com/auth/gmail.readonly', gmailCompose: 'https://www.googleapis.com/auth/gmail.compose', tasks: 'https://www.googleapis.com/auth/tasks' };
+  /** One sign-in carries every permission the person switched on. */
+  function googleScopes(s) {
+    const l = [s.calAdd ? GSCOPE.calEvents : GSCOPE.calRead];
+    if (s.gmail) { l.push(GSCOPE.gmailRead); if (s.gmailDraft) l.push(GSCOPE.gmailCompose); }
+    if (s.tasks) l.push(GSCOPE.tasks);
+    return l.join(' ');
+  }
+  const API_NAMES = { Calendar: 'Google Calendar API', Gmail: 'Gmail API', Tasks: 'Google Tasks API' };
+  function googleErrorText(status, body, api = 'Calendar') {
+    const b = String(body || ''); let msg = ''; try { const j = JSON.parse(b); msg = (j.error && j.error.message) || ''; } catch { /* not JSON */ }
+    const lower = api.toLowerCase();
+    if (status === 403 && /has not been used|disabled|accessNotConfigured|not enabled|SERVICE_DISABLED/i.test(b)) return `The ${API_NAMES[api] || api} is not switched on for your Google Cloud project. Open console.cloud.google.com > APIs & Services > Library > ${API_NAMES[api] || api} > Enable.`;
+    if (status === 403 && /insufficient|scope|ACCESS_TOKEN_SCOPE/i.test(b)) return `Google hasn't given me ${lower} permission yet. In Settings tap Reconnect Google and allow it.`;
+    if (status === 403) return `Google refused ${lower} access${msg ? ' (' + msg + ')' : ''}. Tap Disconnect, then Connect again and allow access.`;
+    if (status === 401) return 'Your Google sign-in expired. Tap Connect Google again.';
+    if (status === 0) return 'I couldn\'t reach Google just now.';
+    return `Google said ${status}${msg ? ': ' + msg : ''}.`;
+  }
+
+  // Gmail
+  const MAIL_WORD = '(?:e-?mails?|mails?|inbox|gmail|surel|kotak masuk)';
+  function draftIntent(text) {
+    const t = String(text || '').toLowerCase();
+    if (/whatsapp|\bwa\b/.test(t)) return false;
+    return new RegExp(`\\b(?:draft|compose|write|reply|respond|balas|buat(?:kan)?|tulis(?:kan)?)\\b[^.?!]{0,40}\\b${MAIL_WORD}\\b`).test(t) || /\b(?:reply|respond|balas)\b[^.?!]{0,12}\b(?:to|ke)\b[^.?!]{0,40}\b(?:e-?mail|surel)\b/.test(t);
+  }
+  function gmailIntent(text) {
+    const t = String(text || '').toLowerCase();
+    if (draftIntent(t)) return false;
+    return new RegExp(`\\b(?:check|read|show|any|new|latest|recent|unread|summari[sz]e|summary|what(?:'s| is)? in|cek|baca|ada|ringkas|lihat|tampilkan)\\b[^.?!]{0,40}\\b${MAIL_WORD}\\b|\\b${MAIL_WORD}\\b[^.?!]{0,25}\\b(?:from|today|new|unread|baru|dari|hari ini|masuk)\\b`).test(t);
+  }
+  const safeQuery = (v) => String(v || '').replace(/["()\\{}]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+  const MAIL_BASE = 'in:inbox -category:promotions -category:social -category:forums';
+  /** Turn "any new email from Budi" into a Gmail search. */
+  function emailQuery(text) {
+    const t = String(text || ''), low = t.toLowerCase();
+    const m = t.match(/\b(?:from|dari)\s+([A-Za-z0-9@._'’\- ]{2,40}?)(?=\s+(?:today|yesterday|this|last|about|in|hari ini|kemarin)\b|[?.!,]|$)/i);
+    if (m && safeQuery(m[1])) return { q: `from:(${safeQuery(m[1])}) newer_than:60d`, sender: safeQuery(m[1]), unread: false };
+    const unread = !/\b(?:latest|recent|last|terbaru|terakhir)\b/.test(low);
+    const age = /\b(?:today|hari ini)\b/.test(low) ? '1d' : '7d';
+    return { q: `${unread ? 'is:unread ' : ''}${MAIL_BASE}${/\bimportant|penting\b/.test(low) ? ' is:important' : ''} newer_than:${age}`, sender: '', unread };
+  }
+  /** What the proactive watcher looks for: unread mail from real people, last day. */
+  const PROACTIVE_MAIL_Q = `is:unread ${MAIL_BASE} newer_than:1d`;
+  const decodeEntities = (s) => String(s || '').replace(/&#(\d+);/g, (_, n) => String.fromCharCode(+n)).replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  function headerOf(msg, name) { const h = ((msg.payload && msg.payload.headers) || []).find((x) => String(x.name).toLowerCase() === name.toLowerCase()); return h ? String(h.value || '') : ''; }
+  function parseFrom(v) {
+    const m = String(v || '').match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
+    const addr = (m ? m[2] : String(v || '')).trim(); let name = m ? m[1].trim() : '';
+    if (!name) name = addr.split('@')[0];
+    return { name, addr };
+  }
+  const isBulk = (addr, listUnsub) => !!listUnsub || /no-?reply|donotreply|do-not-reply|notification|newsletter|mailer-daemon|bounce|updates@|alerts?@/i.test(addr || '');
+  function parseMail(msg) {
+    const f = parseFrom(headerOf(msg, 'From')), lu = headerOf(msg, 'List-Unsubscribe');
+    return { id: msg.id, threadId: msg.threadId, name: f.name, addr: f.addr, subject: headerOf(msg, 'Subject') || '(no subject)',
+      date: Number(msg.internalDate) || Date.parse(headerOf(msg, 'Date')) || 0, snippet: decodeEntities(msg.snippet || ''),
+      unread: (msg.labelIds || []).includes('UNREAD'), bulk: isBulk(f.addr, lu), msgId: headerOf(msg, 'Message-ID'), refs: headerOf(msg, 'References'), replyTo: headerOf(msg, 'Reply-To') };
+  }
+  const fromB64url = (s) => { const t = String(s || '').replace(/-/g, '+').replace(/_/g, '/'); return typeof Buffer !== 'undefined' ? Buffer.from(t, 'base64').toString('utf8') : decodeURIComponent(escape(atob(t))); };
+  /** Readable text of a message: plain part first, else the HTML with tags removed; quoted replies and signatures cut. */
+  function emailBodyText(payload, max = 3000) {
+    const find = (p, type) => { if (!p) return ''; if (p.mimeType === type && p.body && p.body.data) return fromB64url(p.body.data); for (const c of p.parts || []) { const r = find(c, type); if (r) return r; } return ''; };
+    let t = find(payload, 'text/plain');
+    if (!t) t = find(payload, 'text/html').replace(/<(style|script)[\s\S]*?<\/\1>/gi, ' ').replace(/<br\s*\/?>|<\/p>|<\/div>/gi, '\n').replace(/<[^>]+>/g, ' ');
+    t = decodeEntities(t).replace(/\r/g, '');
+    const cut = t.search(/\n\s*(?:On .{5,80} wrote:|-----Original Message-----|From: .+\nSent:|Pada .{5,80} menulis:)/);
+    if (cut > 40) t = t.slice(0, cut);
+    t = t.split('\n').filter((l) => !/^\s*>/.test(l)).join('\n').replace(/\n-- ?\n[\s\S]*$/, '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    return t.slice(0, max);
+  }
+  function timeAgo(ms, now = Date.now(), lang = 'en') {
+    const m = Math.max(0, Math.round((now - ms) / 60000)), id = lang === 'id';
+    if (m < 2) return id ? 'baru saja' : 'just now';
+    if (m < 60) return id ? `${m} menit lalu` : `${m} min ago`;
+    const h = Math.round(m / 60); if (h < 24) return id ? `${h} jam lalu` : `${h}h ago`;
+    const d = Math.round(h / 24); return id ? `${d} hari lalu` : `${d}d ago`;
+  }
+  const clip = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1).replace(/\s+\S*$/, '') + '…' : s; };
+  /** The inbox as a message and a short spoken version. No AI involved. */
+  function formatInbox(mails, { lang = 'en', unread = true, sender = '', now = Date.now(), skipped = 0 } = {}) {
+    const id = lang === 'id', n = mails.length;
+    if (!n) { const t = sender ? (id ? `Aku tidak menemukan email dari ${sender}.` : `I couldn't find any email from ${sender}.`) : (unread ? (id ? 'Kotak masukmu bersih: tidak ada email baru.' : 'Your inbox is clear: no new emails.') : (id ? 'Aku tidak menemukan email.' : 'I couldn\'t find any emails.')); return { text: t, speak: t }; }
+    const cnt = `${n}${n >= 10 ? '+' : ''}`;
+    const head = sender ? (id ? `Email terbaru dari ${sender}:` : `Latest from ${sender}:`) : (id ? `Kamu punya ${cnt} email${unread ? ' baru' : ''}.` : `You have ${cnt} ${unread ? 'new ' : ''}email${n > 1 ? 's' : ''}.`);
+    const lines = mails.slice(0, 6).map((m) => `• ${m.name}: ${clip(m.subject, 60)} (${timeAgo(m.date, now, lang)})${m.snippet ? '\n   ' + clip(m.snippet, 90) : ''}`);
+    const top = mails.slice(0, 3).map((m) => (id ? `Dari ${m.name}: ${clip(m.subject, 60)}.` : `From ${m.name}: ${clip(m.subject, 60)}.`)).join(' ');
+    const note = skipped ? `\n\n${id ? `(+${skipped} pesan otomatis tidak ditampilkan)` : `(+${skipped} automated message${skipped > 1 ? 's' : ''} not shown)`}` : '';
+    return { text: `${head}\n\n${lines.join('\n')}${n > 6 ? '\n…' : ''}${note}`, speak: `${head} ${top}` };
+  }
+  function parseDraftJson(out) {
+    const m = String(out || '').match(/\{[\s\S]*\}/); if (!m) return null;
+    let j; try { j = JSON.parse(m[0]); } catch { return null; }
+    if (j.error) return { missing: true };
+    const kind = j.kind === 'new' ? 'new' : 'reply', instruction = String(j.instruction || '').trim();
+    if (!instruction) return { missing: true };
+    if (kind === 'reply') { const who = safeQuery(j.who); return who ? { kind, who, instruction } : { missing: true }; }
+    const to = String(j.to || '').trim();
+    return /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(to) ? { kind, to, subject: String(j.subject || '').trim().slice(0, 120), instruction } : { missing: true };
+  }
+  function cleanDraft(out) { return String(out || '').replace(/^```[a-z]*\n?|```$/gm, '').replace(/^\s*subject:.*\n+/i, '').trim().slice(0, 4000); }
+  const b64 = (str) => (typeof Buffer !== 'undefined' ? Buffer.from(str, 'utf8').toString('base64') : btoa(unescape(encodeURIComponent(str))));
+  const b64url = (str) => b64(str).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const cleanHeader = (v) => String(v || '').replace(/[\r\n]+/g, ' ').trim();
+  const encodeSubject = (s) => { s = cleanHeader(s); return /^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${b64(s)}?=`; };
+  const replySubject = (s) => (/^\s*re:/i.test(s) ? cleanHeader(s) : `Re: ${cleanHeader(s)}`);
+  /** The message as Gmail's draft API wants it (base64url of a plain RFC 822 text mail). */
+  function buildRaw({ to, subject, body, inReplyTo, references }) {
+    const h = [`To: ${cleanHeader(to)}`, `Subject: ${encodeSubject(subject)}`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: base64'];
+    if (inReplyTo) { h.push(`In-Reply-To: ${cleanHeader(inReplyTo)}`); h.push(`References: ${cleanHeader([references, inReplyTo].filter(Boolean).join(' '))}`); }
+    const bodyB64 = b64(String(body || '')).replace(/(.{76})/g, '$1\r\n');
+    return b64url(`${h.join('\r\n')}\r\n\r\n${bodyB64}`);
+  }
+
+  // Tasks
+  const tasksIntent = (text) => /\b(?:my|the|any|open|pending|today'?s|daftar|tugas)\b[^.?!]{0,20}\b(?:tasks?|to-?do(?:s| list)?|tugas)\b|\b(?:tasks?|to-?do list)\b[^.?!]{0,15}\b(?:today|due|left|pending|hari ini)\b|\b(?:what|apa)\b[^.?!]{0,25}\b(?:tasks?|to-?do|tugas)\b/i.test(String(text || '')) && !taskAddIntent(text);
+  const taskAddIntent = (text) => /^\s*(?:please\s+|tolong\s+)?(?:add|create|new|tambah(?:kan)?|buat(?:kan)?)\s+(?:a\s+|an\s+|satu\s+)?(?:new\s+)?(?:task|to-?do|tugas)\b/i.test(String(text || ''));
+  const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  function parseTaskAdd(text, now = new Date()) {
+    let t = String(text || '').replace(/^\s*(?:please\s+|tolong\s+)?(?:add|create|new|tambah(?:kan)?|buat(?:kan)?)\s+(?:a\s+|an\s+|satu\s+)?(?:new\s+)?(?:task|to-?do|tugas)\b\s*(?:to my (?:list|tasks?)|ke daftar)?\s*[:\-–]?\s*/i, '');
+    let due = '';
+    const m = t.match(/\s*\b(?:for|due|untuk|buat)?\s*\b(today|tomorrow|hari ini|besok)\s*[.!]?$/i);
+    if (m) { const tom = /tomorrow|besok/i.test(m[1]); const d = new Date(now); d.setDate(d.getDate() + (tom ? 1 : 0)); due = dayKey(d); t = t.slice(0, m.index); }
+    t = t.replace(/[.!\s]+$/, '').trim();
+    if (!t) return null;
+    return { type: 'task', title: t.charAt(0).toUpperCase() + t.slice(1, 120), due };
+  }
+  function parseTasks(items, now = new Date()) {
+    const today = dayKey(now);
+    return (items || []).filter((t) => t.status !== 'completed' && String(t.title || '').trim()).map((t) => {
+      const due = t.due ? String(t.due).slice(0, 10) : '';
+      return { id: t.id, title: String(t.title).trim(), due, today: due === today, overdue: !!due && due < today };
+    }).sort((a, b) => (a.due || '9999').localeCompare(b.due || '9999'));
+  }
+  function formatTasks(tasks, { lang = 'en' } = {}) {
+    const id = lang === 'id', n = tasks.length;
+    if (!n) { const t = id ? 'Tidak ada tugas yang terbuka. Santai dulu!' : 'No open tasks. Enjoy the quiet!'; return { text: t, speak: t }; }
+    const due = tasks.filter((t) => t.today || t.overdue);
+    const head = id ? `Ada ${n} tugas terbuka${due.length ? `, ${due.length} jatuh tempo hari ini atau terlambat` : ''}.` : `You have ${n} open task${n > 1 ? 's' : ''}${due.length ? `, ${due.length} due today or overdue` : ''}.`;
+    const lines = tasks.slice(0, 8).map((t) => `• ${t.title}${t.overdue ? (id ? ' (terlambat)' : ' (overdue)') : t.today ? (id ? ' (hari ini)' : ' (today)') : t.due ? ` (${t.due.slice(5)})` : ''}`);
+    return { text: `${head}\n\n${lines.join('\n')}${n > 8 ? '\n…' : ''}`, speak: `${head} ${(due.length ? due : tasks).slice(0, 3).map((t) => t.title).join(', ')}.` };
+  }
+
+  // The proactive watcher: decides what Mira should bring up by herself, without any AI.
+  function inQuiet(now, qs, qe) {
+    const h = now.getHours() + now.getMinutes() / 60;
+    if (qs === qe) return false;
+    return qs < qe ? h >= qs && h < qe : h >= qs || h < qe;
+  }
+  function proactivePlan({ now = new Date(), cfg = {}, state = {}, mails = [], events = [], tasks = null }) {
+    const c = { mail: true, meet: true, task: true, qs: 22, qe: 7, lead: 10, cap: 4, lang: 'en', name: '', ...cfg };
+    const seen = state.seen || {}, t0 = now.getTime(), id = c.lang === 'id';
+    if (inQuiet(now, c.qs, c.qe)) return { items: [], quiet: true };
+    if ((state.log || []).filter((t) => t0 - t < 3600e3).length >= c.cap) return { items: [], capped: true };
+    const items = [], nm = c.name ? ` ${c.name}` : '';
+    if (c.meet) for (const ev of events || []) {
+      const st = ev.start && ev.start.dateTime ? Date.parse(ev.start.dateTime) : NaN;
+      if (isNaN(st) || ev.status === 'cancelled' || (ev.eventType && ev.eventType !== 'default')) continue;
+      if ((ev.attendees || []).some((a) => a.self && a.responseStatus === 'declined')) continue;
+      const mins = (st - t0) / 60000, key = `ev:${ev.id}:${ev.start.dateTime}`;
+      if (mins < -1 || mins > c.lead || seen[key]) continue;
+      const m = Math.max(1, Math.round(mins)), title = clip(ev.summary || '(no title)', 70), loc = ev.location ? clip(ev.location, 40) : '';
+      items.push({ kind: 'meeting', keys: [key], gesture: 'surprise', rank: 0,
+        visible: id ? `“${title}” mulai ${m} menit lagi${loc ? ' · ' + loc : ''}.` : `“${title}” starts in ${m} minute${m > 1 ? 's' : ''}${loc ? ' · ' + loc : ''}.`,
+        speak: id ? `Hei${nm}, ${title} mulai ${m} menit lagi.` : `Heads up${nm}: ${title} starts in ${m} minute${m > 1 ? 's' : ''}.` });
+    }
+    if (c.mail) {
+      const fresh = (mails || []).filter((m) => m.unread && !m.bulk && !seen[`m:${m.id}`] && t0 - m.date < 24 * 3600e3).sort((a, b) => b.date - a.date);
+      if (fresh.length) {
+        const top = fresh[0], n = fresh.length, subj = clip(top.subject, 70);
+        items.push({ kind: 'mail', keys: fresh.map((m) => `m:${m.id}`), gesture: 'wave', rank: 1, act: { type: 'mailopen', mails: fresh.slice(0, 5), label: n > 1 ? (id ? 'Tampilkan' : 'Show them') : (id ? 'Bacakan' : 'Read it') },
+          visible: n === 1 ? (id ? `Email baru dari ${top.name}: “${subj}”.` : `New email from ${top.name}: “${subj}”.`) : (id ? `Ada ${n} email baru. Terbaru dari ${top.name}: “${subj}”.` : `You have ${n} new emails. The latest is from ${top.name}: “${subj}”.`),
+          speak: n === 1 ? (id ? `Ada email baru dari ${top.name}. ${subj}. Mau kubacakan?` : `New email from ${top.name}. ${subj}. Want me to read it?`) : (id ? `Ada ${n} email baru. Terbaru dari ${top.name}: ${subj}.` : `You have ${n} new emails. The latest is from ${top.name}: ${subj}.`) });
+      }
+    }
+    if (c.task && tasks && state.taskDay !== dayKey(now) && now.getHours() >= 8) {
+      const due = tasks.filter((t) => t.today || t.overdue), over = due.filter((t) => t.overdue).length;
+      if (due.length) {
+        const names = due.slice(0, 3).map((t) => clip(t.title, 40)).join(', ');
+        items.push({ kind: 'task', keys: [`t:${dayKey(now)}`], gesture: 'think', rank: 2,
+          visible: id ? `Ada ${due.length} tugas hari ini${over ? ` (${over} terlambat)` : ''}: ${names}.` : `You have ${due.length} task${due.length > 1 ? 's' : ''} due today${over ? ` (${over} overdue)` : ''}: ${names}.`,
+          speak: id ? `Ada ${due.length} tugas hari ini: ${names}.` : `You have ${due.length} task${due.length > 1 ? 's' : ''} due today: ${names}.` });
+      }
+    }
+    return { items: items.sort((a, b) => a.rank - b.rank) };
+  }
+  function deliverItem(state, item, now = new Date()) {
+    const t0 = now.getTime(), seen = {};
+    for (const [k, v] of Object.entries(state.seen || {})) if (t0 - v < 3 * 864e5) seen[k] = v;
+    for (const k of item.keys) seen[k] = t0;
+    return { ...state, seen, log: [...(state.log || []).filter((t) => t0 - t < 7200e3), t0], taskDay: item.kind === 'task' ? dayKey(now) : state.taskDay || '' };
+  }
+  /** First time the watcher looks: remember what is already in the inbox so only later mail is announced. */
+  function baselineSeen(state, mails, now = new Date()) {
+    const seen = { ...(state.seen || {}) }; for (const m of mails) seen[`m:${m.id}`] = now.getTime();
+    return { ...state, seen, baselined: true };
+  }
+
+  const api = { clip, googleScopes, GSCOPE, googleErrorText, draftIntent, gmailIntent, safeQuery, emailQuery, PROACTIVE_MAIL_Q, parseMail, parseFrom, emailBodyText, timeAgo, formatInbox, parseDraftJson, cleanDraft, buildRaw, replySubject, tasksIntent, taskAddIntent, parseTaskAdd, parseTasks, formatTasks, dayKey, inQuiet, proactivePlan, deliverItem, baselineSeen, reminderIntent, REPEAT_RRULE, REPEAT_TEXT, parseReminderJson, briefIntent, weatherWord, greetingFor, formatBrief, usageOf, usageBump, usageTotal, defaultLimit, usageWarning, BUILD, guessLang, scheduleIntent, isFreeQuestion, parseRange, rangeLabel, normalizeEvents, freeGaps, formatSchedule, calendarIntent, parseEventJson, CATALOG, LITE, defaultPool, describe, available, quotaResetAt, classifyFailure, markFail, markOk, backText, statusOf, restingSummary, soonestReturn,
     stripThink, openaiPayload, parseContacts, whatsappLink, localToRfc, formatEvents, quotaInfo, quotaResetText, GIF_MS, GESTURES, SOUND_LINES, STYLES, VOICES, MODELS, DEFAULT_PERSONA, buildSystemPrompt, parseSSE, eventPayload, splitTags, plain, splitForTts, friendlyError };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AuraCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);

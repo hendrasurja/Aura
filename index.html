@@ -92,14 +92,29 @@
     <label>WhatsApp contacts (one per line)<textarea id="s-contacts" rows="3" placeholder="Budi: 0812 3456 7890&#10;Wife: 0811 222 333"></textarea></label>
     <p class="note">Mira writes the message and opens WhatsApp with it typed in; you tap Send. Names not listed here open WhatsApp's contact picker.</p>
     <div class="conn">
-      <div class="conn-head"><b>Google Calendar</b><span id="cal-status">Not connected</span></div>
+      <div class="conn-head"><b>Google (Calendar, Gmail, Tasks)</b><span id="cal-status">Not connected</span></div>
       <label>Google OAuth Client ID<input id="s-gcid" type="text" placeholder="…apps.googleusercontent.com" autocapitalize="off" spellcheck="false"></label>
-      <label class="row">Let Mira add events<input id="s-caladd" type="checkbox"></label>
-      <button id="btn-cal" class="wide alt">Connect Google Calendar</button>
-      <button id="btn-cal-test" class="wide alt">Test calendar</button>
+      <label class="row">Let Mira add calendar events<input id="s-caladd" type="checkbox"></label>
+      <label class="row">Let Mira read my Gmail<input id="s-gmail" type="checkbox"></label>
+      <label class="row">Let Mira save reply drafts in Gmail<input id="s-gdraft" type="checkbox"></label>
+      <label class="row">Google Tasks<input id="s-tasks" type="checkbox"></label>
+      <button id="btn-cal" class="wide alt">Connect Google</button>
+      <button id="btn-cal-test" class="wide alt">Test connections</button>
       <div id="cal-test-out" class="test-out"></div>
-      <p class="note">She reads your next 7 days. New events always ask for your tap first.</p>
+      <p class="note">Calendar: she reads your next 7 days; new events always wait for your tap. Gmail: she reads sender, subject and a preview; she opens a full email only when you ask her to read or reply to it. Drafts only land in your Gmail drafts, <b>she never sends anything</b>. Whenever you switch on something new here, tap Reconnect Google once. Email text goes to Gemini only, never to backup brains. See SETUP-GMAIL.md for the two extra switches in Google Cloud.</p>
     </div>
+    <h3 class="sec">Proactive Mira</h3>
+    <label class="row">Mira speaks up by herself<input id="s-pro" type="checkbox"></label>
+    <label class="row">New email<input id="s-pmail" type="checkbox"></label>
+    <label class="row">Meetings starting soon<input id="s-pmeet" type="checkbox"></label>
+    <label class="row">Tasks due today (once, after 8:00)<input id="s-ptask" type="checkbox"></label>
+    <label class="row">Say it out loud<input id="s-pvoice" type="checkbox"></label>
+    <label>Check mail<select id="s-pgap"></select></label>
+    <label>Warn about meetings<select id="s-plead"></select></label>
+    <label>Quiet from<select id="s-pqs"></select></label>
+    <label>Quiet until<select id="s-pqe"></select></label>
+    <p class="note">While Aura is open on your phone she checks quietly and then talks to you, with at most 4 interruptions an hour and never during quiet hours. <b>She cannot watch while the app is closed</b>: iPhone doesn't let web apps run in the background. For alerts with the app closed, use "Remind me…" (your Google Calendar rings) or ask for the small server upgrade. If the phone has locked her voice, you get a "Hear it" button instead.</p>
+    <button id="btn-pro-test" class="wide alt">Have her check now</button>
     <div class="conn soon"><div class="conn-head"><b>Chat with Mira in WhatsApp</b><span>Coming next</span></div>
       <p class="note">Her own WhatsApp number, so you can message her like a contact. Needs a small free server; we set it up next.</p></div>
     <div id="s-memory-box"><b>Things Mira remembers</b><ul id="s-memory"></ul></div>
@@ -108,7 +123,7 @@
   </div>
 </section>
 
-<script src="core.js?v=14"></script>
-<script src="app.js?v=14"></script>
+<script src="core.js?v=15"></script>
+<script src="app.js?v=15"></script>
 </body>
 </html>
